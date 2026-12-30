@@ -21,16 +21,26 @@ jobs:
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ${{ matrix.sdk_image }}
+      # Keep the feed workflow's workaround for runner-mounted directory permissions.
+      options: --user root
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86/64
             artifact: x86-64
+            sdk_image: ghcr.io/openwrt/sdk:x86-64-25.12.6@sha256:a17d6436f7add9207513b6edd0370f5a1aeeceeedf3c9080de8909112892f261
           - target: mediatek/filogic
             artifact: mediatek-filogic
+            sdk_image: ghcr.io/openwrt/sdk:mediatek-filogic-25.12.6@sha256:de8a21b5ac9b434abc62dda8d3957d890f18cbd955c6c32eb91c93184fe51e9a
           - target: ramips/mt7621
             artifact: ramips-mt7621
+            sdk_image: ghcr.io/openwrt/sdk:ramips-mt7621-25.12.6@sha256:0d28e4f80933a32cef954e8e476ca258582283984771b952d8f9d9bea1bd789f
     steps:
       # For pull_request this is the proposed merge tree; for workflow_call it
       # is the revision of this central workflow, not the caller's checkout.
@@ -40,18 +50,14 @@ jobs:
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
 
-      - name: Install SDK host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential file gawk gettext libncurses-dev python3 rsync unzip zstd
-
       - name: Build and check APKs
         env:
           TARGET: ${{ matrix.target }}
           PACKAGES_SHA: ${{ inputs.packages_sha }}
           LUCI_SHA: ${{ inputs.luci_sha }}
+          OPENWRT_SDK_IMAGE: ${{ matrix.sdk_image }}
         run: |
-          args=(--target "$TARGET" --output-dir "$RUNNER_TEMP/awg-artifacts")
+          args=(--target "$TARGET" --sdk-dir "${OPENWRT_SDK_DIR:-/builder}" --output-dir "$RUNNER_TEMP/awg-artifacts")
           if [[ -n "$PACKAGES_SHA" ]]; then args+=(--packages-sha "$PACKAGES_SHA"); fi
           if [[ -n "$LUCI_SHA" ]]; then args+=(--luci-sha "$LUCI_SHA"); fi
           scripts/build-packages.sh "${args[@]}"

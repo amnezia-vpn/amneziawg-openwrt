@@ -16,12 +16,16 @@ usage() {
         '  --output-dir PATH    New directory (default: WORK_DIR/artifacts)' \
         '  --work-dir PATH      New directory (default: created under TMPDIR or /tmp)' \
         '  --sdk-archive FILE   Local SDK archive; still checked against official SHA-256' \
+        '  --sdk-dir PATH       Clean, unpacked SDK; mutually exclusive with --sdk-archive' \
         '  --jobs N             Parallel make jobs, 1–99 (default: 4)' \
         '  --help               Show this help and exit' \
         'Parent directories for --output-dir and --work-dir must exist.'
 }
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+start_phase() { phase_start=$SECONDS; printf '%s: starting\n' "$1"; }
+finish_phase() { printf '%s: completed in %ss\n' "$1" "$((SECONDS - phase_start))"; }
 
 if [[ ${1-} == --help && $# == 1 ]]; then
     usage
@@ -36,11 +40,11 @@ if (( ${#defaults[@]} != 3 )) || [[ ${defaults[0]} != release=* || ${defaults[1]
 fi
 release=${defaults[0]#*=} packages_sha=${defaults[1]#*=} luci_sha=${defaults[2]#*=}
 [[ $release =~ $release_re && $packages_sha =~ $sha_re && $luci_sha =~ $sha_re ]] || die 'invalid default release or commit SHA'
-target= work_dir= output_dir= sdk_archive= jobs=4
+target= work_dir= output_dir= sdk_archive= sdk_dir= jobs=4
 declare -A seen=()
 while (( $# )); do
     case $1 in
-        --release|--target|--packages-sha|--luci-sha|--work-dir|--output-dir|--sdk-archive|--jobs) ;;
+        --release|--target|--packages-sha|--luci-sha|--work-dir|--output-dir|--sdk-archive|--sdk-dir|--jobs) ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
     [[ ! ${seen[$1]+set} ]] || die "duplicate argument: $1"
@@ -54,6 +58,7 @@ while (( $# )); do
         --work-dir) work_dir=$2 ;;
         --output-dir) output_dir=$2 ;;
         --sdk-archive) sdk_archive=$2 ;;
+        --sdk-dir) sdk_dir=$2 ;;
         --jobs) jobs=$2 ;;
     esac
     shift 2
@@ -63,11 +68,48 @@ done
 [[ $packages_sha =~ $sha_re && $luci_sha =~ $sha_re ]] || die 'commit SHAs must be 40 lowercase hexadecimal digits'
 [[ $jobs =~ ^[1-9][0-9]?$ ]] || die '--jobs must be between 1 and 99'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'the official SDK requires a Linux x86_64 host'
+[[ -z $sdk_dir || -z $sdk_archive ]] || die '--sdk-dir and --sdk-archive are mutually exclusive'
 [[ -z $sdk_archive || -f $sdk_archive ]] || die "SDK archive not found: $sdk_archive"
+
+start_phase 'SDK preparation'
+if [[ -n $sdk_dir ]]; then
+    [[ -d $sdk_dir ]] || die "SDK directory not found: $sdk_dir"
+    sdk_dir=$(realpath -e -- "$sdk_dir")
+    [[ $sdk_dir != *$'\n'* && $sdk_dir != *$'\r'* ]] || die 'SDK path must be a single line'
+    for file in Makefile rules.mk feeds.conf.default include/version.mk; do
+        [[ -f $sdk_dir/$file ]] || die "SDK directory is not ready: $sdk_dir (missing $file)"
+    done
+    for file in scripts/feeds staging_dir/host/bin/apk; do
+        [[ -x $sdk_dir/$file && -f $sdk_dir/$file ]] || die "SDK directory is not ready: $sdk_dir (missing executable $file)"
+    done
+    # Copying a symlink to a writable directory (e.g. a shared dl cache)
+    # would still let the build write outside the new SDK.
+    for dir in build_dir dl package scripts scripts/config staging_dir staging_dir/host staging_dir/host/bin; do
+        [[ ! -L $sdk_dir/$dir ]] || die "use a clean SDK directory: $sdk_dir ($dir is a symlink)"
+    done
+    for state in .config tmp bin feeds feeds.conf package/feeds; do
+        [[ ! -e $sdk_dir/$state && ! -L $sdk_dir/$state ]] || die "use a clean SDK directory: $sdk_dir (found $state)"
+    done
+    # Fresh release SDKs have no top-level .config and ship sibling target.mk
+    # files too. Use the release fallback and the prebuilt kernel from the SDK.
+    grep -Fxq 'VERSION_NUMBER:=$(if $(VERSION_NUMBER),$(VERSION_NUMBER),'"$release"')' "$sdk_dir/include/version.mk" \
+        || die "SDK directory does not declare OpenWrt $release: $sdk_dir"
+    sdk_kernels=("$sdk_dir"/build_dir/target-*/linux-"${target/\//_}"/linux-*/Module.symvers)
+    [[ ${#sdk_kernels[@]} == 1 && -s ${sdk_kernels[0]} ]] || die "SDK directory lacks the prebuilt kernel for $target: $sdk_dir"
+    sdk_compilers=("$sdk_dir"/staging_dir/toolchain-*/bin/*-openwrt-linux-gcc)
+    [[ ${#sdk_compilers[@]} == 1 && -x ${sdk_compilers[0]} ]] || die "SDK directory lacks a unique staged cross-compiler: $sdk_dir"
+fi
 
 # Never reuse or remove a caller-owned directory. Keep paths used by make simple.
 work_dir=$(realpath -m -- "${work_dir:-${TMPDIR:-/tmp}/awg-build.XXXXXXXX}")
 [[ $work_dir =~ ^/[a-zA-Z0-9_./-]+$ ]] || die 'work path must not contain whitespace or special characters'
+if [[ -n $sdk_dir ]]; then
+    [[ $work_dir != "$sdk_dir" && $work_dir != "$sdk_dir/"* ]] || die 'work directory must be outside --sdk-dir'
+    if [[ -n $output_dir ]]; then
+        output_path=$(realpath -m -- "$output_dir")
+        [[ $output_path != "$sdk_dir" && $output_path != "$sdk_dir/"* ]] || die 'output directory must be outside --sdk-dir'
+    fi
+fi
 if [[ ${seen[--work-dir]+set} ]]; then
     mkdir -- "$work_dir" || die 'work directory must be new, with an existing parent'
 else
@@ -79,29 +121,37 @@ output_dir=$(realpath -e -- "$output_dir")
 printf 'OpenWrt %s %s\npackages: %s\nluci: %s\nWork: %s\nOutput: %s\n' "$release" "$target" "$packages_sha" "$luci_sha" "$work_dir" "$output_dir"
 
 curl_https=(curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 20)
-sdk_url="https://downloads.openwrt.org/releases/$release/targets/$target"
-prefix="openwrt-sdk-$release-${target/\//-}_gcc-"
-"${curl_https[@]}" "$sdk_url/sha256sums" -o "$work_dir/sha256sums"
-sdk_entry=$(awk -v prefix="$prefix" '
-    NF == 2 {
-        name = $2
-        sub(/^\*/, "", name)
-        if (index(name, prefix) == 1 && substr(name, length(prefix) + 1) ~ /^[0-9][0-9.]*_musl(_eabi)?\.Linux-x86_64\.tar\.(zst|xz)$/) {
-            count++
-            if (length($1) == 64 && $1 ~ /^[0-9a-f]+$/) { hash = $1; filename = name }
-        }
-    }
-    END { if (count != 1 || hash == "") exit 1; print hash, filename }
-' "$work_dir/sha256sums") || die "expected one official SDK entry for $release $target"
-read -r sdk_hash sdk_name <<< "$sdk_entry"
-if [[ -n $sdk_archive ]]; then
-    cp --reflink=auto -- "$sdk_archive" "$work_dir/$sdk_name"
+if [[ -n $sdk_dir ]]; then
+    cp -a --reflink=auto --no-preserve=ownership -- "$sdk_dir" "$work_dir/sdk"
 else
-    "${curl_https[@]}" "$sdk_url/$sdk_name" -o "$work_dir/$sdk_name"
+    sdk_url="https://downloads.openwrt.org/releases/$release/targets/$target"
+    prefix="openwrt-sdk-$release-${target/\//-}_gcc-"
+    "${curl_https[@]}" "$sdk_url/sha256sums" -o "$work_dir/sha256sums"
+    sdk_entry=$(awk -v prefix="$prefix" '
+        NF == 2 {
+            name = $2
+            sub(/^\*/, "", name)
+            if (index(name, prefix) == 1 && substr(name, length(prefix) + 1) ~ /^[0-9][0-9.]*_musl(_eabi)?\.Linux-x86_64\.tar\.(zst|xz)$/) {
+                count++
+                if (length($1) == 64 && $1 ~ /^[0-9a-f]+$/) { hash = $1; filename = name }
+            }
+        }
+        END { if (count != 1 || hash == "") exit 1; print hash, filename }
+    ' "$work_dir/sha256sums") || die "expected one official SDK entry for $release $target"
+    read -r sdk_hash sdk_name <<< "$sdk_entry"
+    if [[ -n $sdk_archive ]]; then
+        cp --reflink=auto -- "$sdk_archive" "$work_dir/$sdk_name"
+    else
+        "${curl_https[@]}" "$sdk_url/$sdk_name" -o "$work_dir/$sdk_name"
+    fi
+    (cd "$work_dir" && printf '%s  %s\n' "$sdk_hash" "$sdk_name" | sha256sum -c -) || die "SDK SHA-256 verification failed for $sdk_name"
+    mkdir -- "$work_dir/sdk"
+    tar --extract --file "$work_dir/$sdk_name" --strip-components=1 --no-same-owner --no-same-permissions -C "$work_dir/sdk"
 fi
-(cd "$work_dir" && printf '%s  %s\n' "$sdk_hash" "$sdk_name" | sha256sum -c -) || die "SDK SHA-256 verification failed for $sdk_name"
-mkdir -- "$work_dir/sdk" "$work_dir/awg"
-tar --extract --file "$work_dir/$sdk_name" --strip-components=1 --no-same-owner --no-same-permissions -C "$work_dir/sdk"
+finish_phase 'SDK preparation'
+
+start_phase 'Feed preparation'
+mkdir -- "$work_dir/awg"
 
 # Commit-addressed archives of the two fixed public origins. Extract only the
 # requested subtrees; none of the fork's other feed packages enter the SDK.
@@ -154,7 +204,9 @@ for pkg in "${packages[@]}"; do
     resolved=$(realpath -e "package/feeds/awg/$pkg")
     [[ $resolved == "$work_dir/awg/"*/"$pkg" ]] || die "package $pkg was not installed from the AWG feed"
 done
+finish_phase 'Feed preparation'
 
+start_phase 'Compile (including configuration)'
 {
     printf '%s\n' '# CONFIG_ALL is not set' '# CONFIG_ALL_KMODS is not set' '# CONFIG_ALL_NONSHARED is not set' 'CONFIG_LUCI_LANG_ru=y'
     printf 'CONFIG_PACKAGE_%s=y\n' "${expected[@]}"
@@ -200,6 +252,7 @@ goals=()
 for pkg in "${packages[@]}"; do goals+=("package/feeds/awg/$pkg/compile"); done
 printf 'Suppressing %s SDK-default kmods (=m).\n' "${#deselect[@]}"
 make -r -j"$jobs" V=s OPENWRT_BUILD=1 "${deselect[@]}" "${goals[@]}"
+finish_phase 'Compile (including configuration)'
 
 apk_tool=$PWD/staging_dir/host/bin/apk
 apks=()
@@ -235,8 +288,14 @@ done
 cp -- "${apks[@]}" "$output_dir/"
 cd "$output_dir"
 {
-    printf 'release=%s\ntarget=%s\nsdk=%s\nsdk_sha256=%s\npackages_sha=%s\nluci_sha=%s\n\n' \
-        "$release" "$target" "$sdk_name" "$sdk_hash" "$packages_sha" "$luci_sha"
+    printf 'release=%s\ntarget=%s\n' "$release" "$target"
+    if [[ -n $sdk_dir ]]; then
+        printf 'sdk_dir=%s\n' "$sdk_dir"
+        if [[ -n ${OPENWRT_SDK_IMAGE:-} ]]; then printf 'sdk_image=%s\n' "$OPENWRT_SDK_IMAGE"; fi
+    else
+        printf 'sdk=%s\nsdk_sha256=%s\n' "$sdk_name" "$sdk_hash"
+    fi
+    printf 'packages_sha=%s\nluci_sha=%s\n\n' "$packages_sha" "$luci_sha"
     sha256sum -- ./*.apk
 } > manifest.txt
 printf 'Validated APKs and manifest: %s\n' "$output_dir"
