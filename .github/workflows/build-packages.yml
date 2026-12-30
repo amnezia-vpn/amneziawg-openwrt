@@ -1,0 +1,64 @@
+name: Build OpenWrt packages
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      packages_sha:
+        description: Full candidate commit in amnezia-openwrt-packages
+        type: string
+        required: false
+      luci_sha:
+        description: Full candidate commit in amnezia-openwrt-luci
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86/64
+            artifact: x86-64
+          - target: mediatek/filogic
+            artifact: mediatek-filogic
+          - target: ramips/mt7621
+            artifact: ramips-mt7621
+    steps:
+      # For pull_request this is the proposed merge tree; for workflow_call it
+      # is the revision of this central workflow, not the caller's checkout.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install SDK host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential file gawk gettext libncurses-dev python3 rsync unzip zstd
+
+      - name: Build and check APKs
+        env:
+          TARGET: ${{ matrix.target }}
+          PACKAGES_SHA: ${{ inputs.packages_sha }}
+          LUCI_SHA: ${{ inputs.luci_sha }}
+        run: |
+          args=(--target "$TARGET" --output-dir "$RUNNER_TEMP/awg-artifacts")
+          if [[ -n "$PACKAGES_SHA" ]]; then args+=(--packages-sha "$PACKAGES_SHA"); fi
+          if [[ -n "$LUCI_SHA" ]]; then args+=(--luci-sha "$LUCI_SHA"); fi
+          scripts/build-packages.sh "${args[@]}"
+
+      - name: Save CI artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: amneziawg-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/awg-artifacts/
+          if-no-files-found: error
