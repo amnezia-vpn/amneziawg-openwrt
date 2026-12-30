@@ -1,4 +1,4 @@
-name: Build OpenWrt packages
+name: Check OpenWrt package builds
 
 on:
   pull_request:
@@ -44,7 +44,7 @@ jobs:
     steps:
       # For pull_request this is the proposed merge tree; for workflow_call it
       # is the revision of this central workflow, not the caller's checkout.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@v6
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
@@ -63,7 +63,7 @@ jobs:
           scripts/build-packages.sh "${args[@]}"
 
       - name: Save CI artifacts
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@v6
         with:
           name: amneziawg-${{ matrix.artifact }}
           path: ${{ runner.temp }}/awg-artifacts/
