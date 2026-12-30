@@ -1,0 +1,79 @@
+name: Build OpenWrt release artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Stable OpenWrt release (25.12.0 or later, for example 25.12.6)'
+        type: string
+        required: true
+      target:
+        description: 'Comma-separated TARGET/SUBTARGET values (for example x86/64,malta/be64); leave blank to build all targets.'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Discover targets and pin SDK images
+        id: plan
+        env:
+          RELEASE: ${{ inputs.release }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          matrix=$(scripts/plan-release-build.sh --release "$RELEASE" --target "$TARGET")
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.release }} ${{ matrix.target }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    container:
+      image: ${{ matrix.sdk_image }}
+      options: --user root
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and verify release APKs
+        env:
+          OPENWRT_SDK_IMAGE: ${{ matrix.sdk_image }}
+          RELEASE: ${{ matrix.release }}
+          TARGET: ${{ matrix.target }}
+          EXPECTED_KERNEL: ${{ matrix.kernel }}
+        run: |
+          scripts/build-packages.sh --release "$RELEASE" --target "$TARGET" \
+            --sdk-dir "${OPENWRT_SDK_DIR:-/builder}" --expected-kernel "$EXPECTED_KERNEL" \
+            --output-dir "$RUNNER_TEMP/awg-artifacts"
+
+      - name: Save release artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: amneziawg-${{ matrix.artifact }}
+          path: ${{ runner.temp }}/awg-artifacts/
+          if-no-files-found: error

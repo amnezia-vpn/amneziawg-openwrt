@@ -17,6 +17,7 @@ usage() {
         '  --work-dir PATH      New directory (default: created under TMPDIR or /tmp)' \
         '  --sdk-archive FILE   Local SDK archive; still checked against official SHA-256' \
         '  --sdk-dir PATH       Clean, unpacked SDK; mutually exclusive with --sdk-archive' \
+        '  --expected-kernel VERSION  Exact official kernel package version to require in the kmod APK' \
         '  --jobs N             Parallel make jobs, 1–99 (default: 4)' \
         '  --help               Show this help and exit' \
         'Parent directories for --output-dir and --work-dir must exist.'
@@ -34,17 +35,18 @@ fi
 
 sha_re='^[0-9a-f]{40}$'
 release_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+kernel_re='^[0-9]+\.[0-9]+\.[0-9]+~[a-f0-9]{32}-r[0-9]+$'
 mapfile -t defaults < "$(dirname -- "${BASH_SOURCE[0]}")/build-defaults.conf"
 if (( ${#defaults[@]} != 3 )) || [[ ${defaults[0]} != release=* || ${defaults[1]} != packages_sha=* || ${defaults[2]} != luci_sha=* ]]; then
     die 'invalid build-defaults.conf (expected release, packages_sha, luci_sha in order)'
 fi
 release=${defaults[0]#*=} packages_sha=${defaults[1]#*=} luci_sha=${defaults[2]#*=}
 [[ $release =~ $release_re && $packages_sha =~ $sha_re && $luci_sha =~ $sha_re ]] || die 'invalid default release or commit SHA'
-target= work_dir= output_dir= sdk_archive= sdk_dir= jobs=4
+target= work_dir= output_dir= sdk_archive= sdk_dir= expected_kernel= jobs=4
 declare -A seen=()
 while (( $# )); do
     case $1 in
-        --release|--target|--packages-sha|--luci-sha|--work-dir|--output-dir|--sdk-archive|--sdk-dir|--jobs) ;;
+        --release|--target|--packages-sha|--luci-sha|--work-dir|--output-dir|--sdk-archive|--sdk-dir|--expected-kernel|--jobs) ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
     [[ ! ${seen[$1]+set} ]] || die "duplicate argument: $1"
@@ -59,6 +61,7 @@ while (( $# )); do
         --output-dir) output_dir=$2 ;;
         --sdk-archive) sdk_archive=$2 ;;
         --sdk-dir) sdk_dir=$2 ;;
+        --expected-kernel) expected_kernel=$2 ;;
         --jobs) jobs=$2 ;;
     esac
     shift 2
@@ -67,6 +70,7 @@ done
 [[ $target =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*$ ]] || die '--target must have the form TARGET/SUBTARGET'
 [[ $packages_sha =~ $sha_re && $luci_sha =~ $sha_re ]] || die 'commit SHAs must be 40 lowercase hexadecimal digits'
 [[ $jobs =~ ^[1-9][0-9]?$ ]] || die '--jobs must be between 1 and 99'
+[[ -z $expected_kernel || $expected_kernel =~ $kernel_re ]] || die '--expected-kernel must have the form X.Y.Z~VERMAGIC-rN'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'the official SDK requires a Linux x86_64 host'
 [[ -z $sdk_dir || -z $sdk_archive ]] || die '--sdk-dir and --sdk-archive are mutually exclusive'
 [[ -z $sdk_archive || -f $sdk_archive ]] || die "SDK archive not found: $sdk_archive"
@@ -255,7 +259,7 @@ make -r -j"$jobs" V=s OPENWRT_BUILD=1 "${deselect[@]}" "${goals[@]}"
 finish_phase 'Compile (including configuration)'
 
 apk_tool=$PWD/staging_dir/host/bin/apk
-apks=()
+apks=() package_versions=() kernel_abi=
 for pkg in "${expected[@]}"; do
     mapfile -t matches < <(find bin -type f -name "$pkg-[0-9]*.apk" -size +0c)
     [[ ${#matches[@]} == 1 ]] || die "expected one nonempty $pkg APK, found ${#matches[@]}"
@@ -264,18 +268,33 @@ for pkg in "${expected[@]}"; do
     "$apk_tool" --allow-untrusted verify "$apk"
     meta=$("$apk_tool" --allow-untrusted adbdump "$apk")
     grep -Fxq "  name: $pkg" <<< "$meta" || die "unexpected package name in $apk"
+    version=$(awk '
+        /^  version: [^[:space:]]+$/ { version = $2; count++ }
+        END { if (count != 1) exit 1; print version }
+    ' <<< "$meta") || die "expected one package version in $apk"
+    package_versions+=("package_version.$pkg=$version")
     case $pkg in
         kmod-amneziawg) dep='kernel=[^[:space:]]+' ;;
         amneziawg-tools) dep='kmod-amneziawg' ;;
         luci-proto-amneziawg) dep='amneziawg-tools' ;;
         luci-i18n-amneziawg-ru) dep='luci-proto-amneziawg' ;;
     esac
-    awk -v dep="$dep" '
+    dependency=$(awk -v dep="$dep" -v pkg="$pkg" '
         /^  depends:/ { in_dep = 1; next }
         /^  [^ ]/ { in_dep = 0 }
-        in_dep && $0 ~ ("^    - " dep "$") { found = 1; print }
-        END { exit !found }
-    ' <<< "$meta" || die "$pkg has no expected dependency: $dep"
+        in_dep && $0 ~ ("^    - " dep "$") { dependency = $2; count++ }
+        in_dep && $0 ~ /^    - kernel([=<>~!]|$)/ { kernel_count++ }
+        END {
+            if (count != 1 || (pkg == "kmod-amneziawg" && kernel_count != 1)) exit 1
+            print dependency
+        }
+    ' <<< "$meta") || die "$pkg must have exactly one expected dependency: $dep"
+    printf '%s\n' "$dependency"
+    if [[ $pkg == kmod-amneziawg ]]; then
+        kernel_abi=${dependency#kernel=}
+        [[ -z $expected_kernel || $kernel_abi == "$expected_kernel" ]] \
+            || die "$pkg kernel ABI mismatch: expected kernel=$expected_kernel, found $dependency"
+    fi
     if [[ $target == x86/64 && $pkg == amneziawg-tools ]]; then
         mkdir -- "$work_dir/smoke"
         "$apk_tool" --allow-untrusted extract --no-chown --destination "$work_dir/smoke" "$apk"
@@ -295,7 +314,8 @@ cd "$output_dir"
     else
         printf 'sdk=%s\nsdk_sha256=%s\n' "$sdk_name" "$sdk_hash"
     fi
-    printf 'packages_sha=%s\nluci_sha=%s\n\n' "$packages_sha" "$luci_sha"
+    printf 'packages_sha=%s\nluci_sha=%s\nkernel_abi=%s\n' "$packages_sha" "$luci_sha" "$kernel_abi"
+    printf '%s\n' "${package_versions[@]}" ''
     sha256sum -- ./*.apk
 } > manifest.txt
 printf 'Validated APKs and manifest: %s\n' "$output_dir"
